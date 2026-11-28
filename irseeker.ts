@@ -22,15 +22,21 @@ namespace irSeeker {
     let lastRead = -1000
     let modeSet = false
     let connectedOk = false
+    let failCount = 0
 
     // A real frame is self-consistent: either (no ball) best sensor 0 and bearing 361,
     // or (ball) best sensor 1..12 and bearing 0..359. An unplugged bus reading all
     // zeros fails this test, so it is treated as "not connected".
     function frameIsValid(buf: Buffer): boolean {
-        const best = buf.getUint8(SENSOR_COUNT)
-        const angle = buf.getNumber(NumberFormat.UInt16LE, SENSOR_COUNT + 2)
-        if (best == 0) return angle == ANGLE_NONE
-        return best <= SENSOR_COUNT && angle <= 359
+        // An empty bus reads all 0 (or all 255); anything else is treated as a real frame.
+        let allZero = true
+        let allFF = true
+        for (let i = 0; i < buf.length; i++) {
+            const b = buf.getUint8(i)
+            if (b != 0) allZero = false
+            if (b != 255) allFF = false
+        }
+        return !allZero && !allFF
     }
 
     // Read a fresh frame if the cached one is old. Sets connectedOk.
@@ -43,15 +49,21 @@ namespace irSeeker {
         if (!modeSet) {
             pins.i2cWriteNumber(I2C_ADDR, REG_ALL, NumberFormat.UInt8BE)
             modeSet = true
+            basic.pause(50) // give the seeker time to switch registers
         }
 
         const buf = pins.i2cReadBuffer(I2C_ADDR, FRAME_LEN)
         if (buf.length == FRAME_LEN && frameIsValid(buf)) {
             frame = buf
             connectedOk = true
+            failCount = 0
         } else {
             connectedOk = false
-            modeSet = false // re-send the mode next time (e.g. after a reset)
+            failCount++
+            if (failCount >= 10) {
+                modeSet = false // re-send the mode after a run of failures (e.g. a reset)
+                failCount = 0
+            }
         }
     }
 
