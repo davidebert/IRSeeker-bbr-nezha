@@ -1,0 +1,20 @@
+{
+    "name": "irseeker",
+    "version": "0.1.0",
+    "description": "Building Block Robotics IR Seeker (I2C) blocks for micro:bit, Nezha Pro and PlanetX breakout",
+    "license": "MIT",
+    "dependencies": {
+        "core": "*"
+    },
+    "files": [
+        "README.md",
+        "irseeker.ts"
+    ],
+    "testFiles": [
+        "test.ts"
+    ],
+    "public": true,
+    "targetVersions": {
+        "target": "7.0.0"
+    }
+}
