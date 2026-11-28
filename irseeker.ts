@@ -23,6 +23,16 @@ namespace irSeeker {
     let modeSet = false
     let connectedOk = false
 
+    // A real frame is self-consistent: either (no ball) best sensor 0 and bearing 361,
+    // or (ball) best sensor 1..12 and bearing 0..359. An unplugged bus reading all
+    // zeros fails this test, so it is treated as "not connected".
+    function frameIsValid(buf: Buffer): boolean {
+        const best = buf.getUint8(SENSOR_COUNT)
+        const angle = buf.getNumber(NumberFormat.UInt16LE, SENSOR_COUNT + 2)
+        if (best == 0) return angle == ANGLE_NONE
+        return best <= SENSOR_COUNT && angle <= 359
+    }
+
     // Read a fresh frame if the cached one is old. Sets connectedOk.
     function refresh(): void {
         const now = input.runningTime()
@@ -31,15 +41,12 @@ namespace irSeeker {
 
         // Select the ALL register once; the seeker remembers it until reset.
         if (!modeSet) {
-            modeSet = pins.i2cWriteNumber(I2C_ADDR, REG_ALL, NumberFormat.UInt8BE) == 0
-        }
-        if (!modeSet) {
-            connectedOk = false
-            return
+            pins.i2cWriteNumber(I2C_ADDR, REG_ALL, NumberFormat.UInt8BE)
+            modeSet = true
         }
 
         const buf = pins.i2cReadBuffer(I2C_ADDR, FRAME_LEN)
-        if (buf.length == FRAME_LEN) {
+        if (buf.length == FRAME_LEN && frameIsValid(buf)) {
             frame = buf
             connectedOk = true
         } else {
@@ -108,7 +115,7 @@ namespace irSeeker {
     export function ballStrength(): number {
         refresh()
         if (!connectedOk) return 0
-        return frame.getUInt8At(SENSOR_COUNT + 1)
+        return frame.getUint8(SENSOR_COUNT + 1)
     }
 
     /**
@@ -120,7 +127,7 @@ namespace irSeeker {
     export function bestSensor(): number {
         refresh()
         if (!connectedOk) return 0
-        return frame.getUInt8At(SENSOR_COUNT)
+        return frame.getUint8(SENSOR_COUNT)
     }
 
     /**
@@ -135,6 +142,6 @@ namespace irSeeker {
         refresh()
         if (!connectedOk) return 0
         sensor = Math.constrain(Math.round(sensor), 1, SENSOR_COUNT)
-        return frame.getUInt8At(sensor - 1)
+        return frame.getUint8(sensor - 1)
     }
 }
