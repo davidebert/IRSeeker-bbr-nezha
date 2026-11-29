@@ -1,12 +1,21 @@
 /**
  * Blocks for the Building Block Robotics IR Seeker, read over I2C.
  *
- * The seeker must be in ADVANCED_MODE (DIP switch 2 up) so its I2C port is on.
- * Register 0x02 ("ALL") returns one 16-byte frame:
+ * Two reply formats are supported, detected automatically:
+ *
+ * FULL FRAME (2026 beta firmware, register 0x02), 16 bytes:
  *   bytes 0..11   raw pulse count for sensors 1..12 (0..255)
- *   byte  12      best sensor 1..12 (0 = no ball)
- *   byte  13      strength 0..100
+ *   byte  12      best sensor, 1..12 (0 = no ball)
+ *   byte  13      strength, 0..100 (bigger = closer)
  *   bytes 14..15  bearing, little-endian uint16, 0..359 degrees, 361 = no ball
+ *
+ * BASIC (older firmware): 2 real bytes, the rest of the read is 0xFF padding.
+ *   byte 0  best sensor, 1..12 (0 = no ball)
+ *   byte 1  signal strength, bigger = closer
+ * The bearing is then worked out from the best sensor (30 degrees per sensor).
+ *
+ * The direction blocks average the last few bearings (so a ball sitting between two
+ * sensors does not make the direction jump around) and add an adjustable "front" offset.
  */
 //% weight=90 color=#E8602C icon="\uf192" block="IR Seeker"
 //% groups='["Ball", "Advanced"]'
@@ -16,19 +25,21 @@ namespace irSeeker {
     const SENSOR_COUNT = 12
     const FRAME_LEN = SENSOR_COUNT + 4
     const ANGLE_NONE = 361
+    const DEGREES_PER_SENSOR = 30 // used only for the basic reply
     const CACHE_MS = 15 // reuse a frame for this long so one loop sees consistent values
+    const SMOOTH_COUNT = 5 // number of recent bearings averaged
 
     let frame: Buffer = null
+    let fullFrame = false
     let lastRead = -1000
     let modeSet = false
     let connectedOk = false
     let failCount = 0
+    let history: number[] = []
+    let frontOffset = 0
 
-    // A real frame is self-consistent: either (no ball) best sensor 0 and bearing 361,
-    // or (ball) best sensor 1..12 and bearing 0..359. An unplugged bus reading all
-    // zeros fails this test, so it is treated as "not connected".
+    // An empty bus reads all 0 (or all 255); anything else is treated as a real reply.
     function frameIsValid(buf: Buffer): boolean {
-        // An empty bus reads all 0 (or all 255); anything else is treated as a real frame.
         let allZero = true
         let allFF = true
         for (let i = 0; i < buf.length; i++) {
@@ -39,13 +50,56 @@ namespace irSeeker {
         return !allZero && !allFF
     }
 
-    // Read a fresh frame if the cached one is old. Sets connectedOk.
+    // Full-frame replies fill bytes 2..15 with data; basic replies leave them at 0xFF.
+    function isFullFrame(buf: Buffer): boolean {
+        for (let i = 2; i < buf.length; i++) {
+            if (buf.getUint8(i) != 255) return true
+        }
+        return false
+    }
+
+    // Bearing in the latest reply, 0..359, or ANGLE_NONE.
+    function instantAngle(): number {
+        const best = frame.getUint8(fullFrame ? SENSOR_COUNT : 0)
+        if (best < 1 || best > SENSOR_COUNT) return ANGLE_NONE
+        if (fullFrame) {
+            const a = frame.getNumber(NumberFormat.UInt16LE, SENSOR_COUNT + 2)
+            return a <= 359 ? a : ANGLE_NONE
+        }
+        return (best % SENSOR_COUNT) * DEGREES_PER_SENSOR // sensor 12 = 0, sensor 1 = 30, sensor 3 = 90
+    }
+
+    // Keep the last few bearings; forget them all when the ball is lost.
+    function recordAngle(a: number): void {
+        if (a == ANGLE_NONE) {
+            history = []
+            return
+        }
+        history.push(a)
+        if (history.length > SMOOTH_COUNT) history.shift()
+    }
+
+    // Average of the recent bearings, treating them as angles on a circle (so 350 and 10 give 0).
+    function smoothedAngle(): number {
+        let s = 0
+        let c = 0
+        for (const a of history) {
+            const r = a * Math.PI / 180
+            s += Math.sin(r)
+            c += Math.cos(r)
+        }
+        let deg = Math.round(Math.atan2(s, c) * 180 / Math.PI)
+        if (deg < 0) deg += 360
+        return deg % 360
+    }
+
+    // Read a fresh reply if the cached one is old. Sets connectedOk.
     function refresh(): void {
         const now = input.runningTime()
         if (frame && connectedOk && now - lastRead < CACHE_MS) return
         lastRead = now
 
-        // Select the ALL register once; the seeker remembers it until reset.
+        // Ask for the full frame once. Units without it ignore this and keep sending basic replies.
         if (!modeSet) {
             pins.i2cWriteNumber(I2C_ADDR, REG_ALL, NumberFormat.UInt8BE)
             modeSet = true
@@ -55,10 +109,13 @@ namespace irSeeker {
         const buf = pins.i2cReadBuffer(I2C_ADDR, FRAME_LEN)
         if (buf.length == FRAME_LEN && frameIsValid(buf)) {
             frame = buf
+            fullFrame = isFullFrame(buf)
             connectedOk = true
             failCount = 0
+            recordAngle(instantAngle())
         } else {
             connectedOk = false
+            history = []
             failCount++
             if (failCount >= 10) {
                 modeSet = false // re-send the mode after a run of failures (e.g. a reset)
@@ -67,10 +124,19 @@ namespace irSeeker {
         }
     }
 
+    // Best sensor 1..12, or 0 if none (or if the byte is not a sensor number).
+    function bestSensorNumber(): number {
+        refresh()
+        if (!connectedOk) return 0
+        const n = frame.getUint8(fullFrame ? SENSOR_COUNT : 0)
+        return n >= 1 && n <= SENSOR_COUNT ? n : 0
+    }
+
+    // Smoothed bearing plus the front offset, 0..359, or ANGLE_NONE.
     function rawAngle(): number {
         refresh()
-        if (!connectedOk) return ANGLE_NONE
-        return frame.getNumber(NumberFormat.UInt16LE, SENSOR_COUNT + 2)
+        if (!connectedOk || history.length == 0) return ANGLE_NONE
+        return (smoothedAngle() + frontOffset) % 360
     }
 
     /**
@@ -96,6 +162,7 @@ namespace irSeeker {
 
     /**
      * Direction of the ball in degrees, 0 to 359. Returns -1 if no ball is seen.
+     * This averages the last few readings so it is steadier than the raw value.
      */
     //% blockId=irseeker_direction
     //% block="IR ball direction (0 to 359)"
@@ -106,7 +173,7 @@ namespace irSeeker {
     }
 
     /**
-     * Direction of the ball from -180 (left) to 180 (right) relative to the 0 degree mark.
+     * Direction of the ball from -180 to 180, measured from the front mark.
      * Returns 0 if no ball is seen, so check "IR ball visible" first.
      */
     //% blockId=irseeker_signed_direction
@@ -119,15 +186,39 @@ namespace irSeeker {
     }
 
     /**
-     * How strong the ball signal is, 0 to 100. Returns 0 if no ball is seen.
+     * How strong the ball signal is. Bigger means closer. Returns 0 if no ball is seen.
      */
     //% blockId=irseeker_strength
-    //% block="IR ball strength (0 to 100)"
+    //% block="IR ball strength"
     //% group="Ball" weight=80
     export function ballStrength(): number {
+        if (bestSensorNumber() == 0) return 0
+        return frame.getUint8(fullFrame ? SENSOR_COUNT + 1 : 1)
+    }
+
+    /**
+     * Treat the ball's current direction as straight ahead (0 degrees).
+     * Hold the ball still in front of the robot for about a second, then run this block.
+     */
+    //% blockId=irseeker_calibrate_front
+    //% block="IR set current ball direction as front"
+    //% group="Advanced" weight=75
+    export function calibrateFront(): void {
         refresh()
-        if (!connectedOk) return 0
-        return frame.getUint8(SENSOR_COUNT + 1)
+        if (!connectedOk || history.length == 0) return
+        frontOffset = (360 - smoothedAngle()) % 360
+    }
+
+    /**
+     * Turn all directions by a fixed number of degrees.
+     * @param degrees amount added to every direction, eg: 0
+     */
+    //% blockId=irseeker_set_offset
+    //% block="IR set front direction offset to %degrees degrees"
+    //% degrees.min=-359 degrees.max=359 degrees.defl=0
+    //% group="Advanced" weight=74
+    export function setFrontOffset(degrees: number): void {
+        frontOffset = ((Math.round(degrees) % 360) + 360) % 360
     }
 
     /**
@@ -137,13 +228,12 @@ namespace irSeeker {
     //% block="IR best sensor number"
     //% group="Advanced" weight=70
     export function bestSensor(): number {
-        refresh()
-        if (!connectedOk) return 0
-        return frame.getUint8(SENSOR_COUNT)
+        return bestSensorNumber()
     }
 
     /**
      * Raw reading (0 to 255) from one of the 12 sensors.
+     * Only available on units that send the full frame; otherwise returns 0.
      * @param sensor which sensor, 1 to 12
      */
     //% blockId=irseeker_sensor_reading
@@ -152,7 +242,7 @@ namespace irSeeker {
     //% group="Advanced" weight=65
     export function sensorReading(sensor: number): number {
         refresh()
-        if (!connectedOk) return 0
+        if (!connectedOk || !fullFrame) return 0
         sensor = Math.constrain(Math.round(sensor), 1, SENSOR_COUNT)
         return frame.getUint8(sensor - 1)
     }
