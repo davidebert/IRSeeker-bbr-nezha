@@ -26,8 +26,8 @@ namespace irSeeker {
     const FRAME_LEN = SENSOR_COUNT + 4
     const ANGLE_NONE = 361
     const DEGREES_PER_SENSOR = 30 // used only for the basic reply
-    const CACHE_MS = 15 // reuse a frame for this long so one loop sees consistent values
-    const SMOOTH_COUNT = 5 // number of recent bearings averaged
+    const CACHE_MS = 10 // reuse a frame for this long so one loop sees consistent values
+    let smoothCount = 3 // number of recent bearings averaged (1 = no smoothing)
 
     let frame: Buffer = null
     let fullFrame = false
@@ -37,6 +37,8 @@ namespace irSeeker {
     let failCount = 0
     let history: number[] = []
     let frontOffset = 0
+    let closeStrength = -1 // -1 = use the default for the firmware in use
+    let closeState = false
 
     // An empty bus reads all 0 (or all 255); anything else is treated as a real reply.
     function frameIsValid(buf: Buffer): boolean {
@@ -76,7 +78,7 @@ namespace irSeeker {
             return
         }
         history.push(a)
-        if (history.length > SMOOTH_COUNT) history.shift()
+        while (history.length > smoothCount) history.shift()
     }
 
     // Average of the recent bearings, treating them as angles on a circle (so 350 and 10 give 0).
@@ -197,6 +199,44 @@ namespace irSeeker {
     }
 
     /**
+     * True when the ball is close to the robot. The direction is least reliable at this range,
+     * so a simple robot can just drive straight ahead while this is true.
+     * It switches on at the close strength and off a few points below it, so it does not flicker.
+     */
+    //% blockId=irseeker_is_close
+    //% block="IR ball is close"
+    //% group="Ball" weight=82
+    export function ballIsClose(): boolean {
+        const s = ballStrength() // also refreshes the reading
+        if (s == 0) {
+            closeState = false
+            return false
+        }
+        // Starting values: about 37 for the basic reply (it reads about 40 at 5 cm and 30 at 30 cm)
+        // and 58 for the full frame (about 63 at 5 cm and 50 at 30 cm). Adjust with the block below.
+        const on = closeStrength >= 0 ? closeStrength : (fullFrame ? 58 : 37)
+        if (closeState) {
+            if (s < on - 3) closeState = false
+        } else if (s >= on) {
+            closeState = true
+        }
+        return closeState
+    }
+
+    /**
+     * Change how strong the signal must be before "IR ball is close" is true.
+     * Use the "IR ball strength" block to see the numbers at the distance you want.
+     * @param strength strength at which the ball counts as close, eg: 37
+     */
+    //% blockId=irseeker_set_close
+    //% block="IR set close strength to %strength"
+    //% strength.min=1 strength.max=100 strength.defl=37
+    //% group="Advanced" weight=72
+    export function setCloseStrength(strength: number): void {
+        closeStrength = Math.constrain(Math.round(strength), 1, 100)
+    }
+
+    /**
      * Treat the ball's current direction as straight ahead (0 degrees).
      * Hold the ball still in front of the robot for about a second, then run this block.
      */
@@ -219,6 +259,19 @@ namespace irSeeker {
     //% group="Advanced" weight=74
     export function setFrontOffset(degrees: number): void {
         frontOffset = ((Math.round(degrees) % 360) + 360) % 360
+    }
+
+    /**
+     * How many recent readings the direction is averaged over.
+     * 1 turns smoothing off (fastest response); bigger is steadier but slower to follow the ball.
+     * @param readings number of readings to average, eg: 3
+     */
+    //% blockId=irseeker_set_smoothing
+    //% block="IR average direction over %readings readings"
+    //% readings.min=1 readings.max=10 readings.defl=3
+    //% group="Advanced" weight=73
+    export function setSmoothing(readings: number): void {
+        smoothCount = Math.constrain(Math.round(readings), 1, 10)
     }
 
     /**
